@@ -54,11 +54,65 @@ await logServerIdentity();
 const stdio = new StdioServerTransport();
 const http = new StreamableHTTPClientTransport(serverUrl);
 
+// Requests relayed to the server that haven't been answered yet, so shutdown can
+// let them finish before exiting.
+const pending = new Set<string | number>();
+
 // Bridge: stdio → http, http → stdio
-stdio.onmessage = (msg) => http.send(msg);
-http.onmessage = (msg) => stdio.send(msg);
-stdio.onclose = () => http.close();
-http.onclose = () => stdio.close();
+stdio.onmessage = (msg) => {
+  if ("method" in msg && "id" in msg) pending.add(msg.id);
+  return http.send(msg);
+};
+http.onmessage = (msg) => {
+  if (!("method" in msg) && "id" in msg && msg.id !== undefined) pending.delete(msg.id);
+  return stdio.send(msg);
+};
+// Each transport's close() fires its own onclose, so without a guard closing
+// either side recurses forever (stdio → http → stdio → …). Latent until 2.0.12,
+// because nothing ever closed the proxy's transports before.
+let transportsClosing = false;
+stdio.onclose = () => {
+  if (transportsClosing) return;
+  transportsClosing = true;
+  void http.close();
+};
+http.onclose = () => {
+  if (transportsClosing) return;
+  transportsClosing = true;
+  void stdio.close();
+};
+
+// Exit when the MCP client closes our stdin (2.0.12). StdioServerTransport only
+// listens for stdin `data`/`error`, never `end`, and once the session is
+// initialized the HTTP transport holds a long-lived GET /mcp stream open, which
+// keeps Node alive. So without this the proxy never exited after its client
+// disconnected, and clients that wait for the child process to exit (e.g. the
+// Python MCP SDK's stdio_client, used by CLI-Anything's browser harness) hung
+// on teardown of every call. In-flight requests get up to PENDING_GRACE_MS to
+// be answered; then the HTTP transport is closed and the process exits.
+// Deliberately does NOT terminate the server-side session (no DELETE /mcp).
+const PENDING_GRACE_MS = 30_000;
+const CLOSE_GRACE_MS = 2_000;
+let shuttingDown = false;
+
+async function shutdown(): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  const deadline = Date.now() + PENDING_GRACE_MS;
+  while (pending.size > 0 && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  if (pending.size > 0) {
+    process.stderr.write(`[domshell-proxy] stdin closed; exiting with ${pending.size} request(s) still unanswered after ${PENDING_GRACE_MS / 1000}s\n`);
+  }
+  // Exit even if close() stalls.
+  setTimeout(() => process.exit(0), CLOSE_GRACE_MS).unref();
+  try { await http.close(); } catch { /* exiting anyway */ }
+  process.exit(0);
+}
+
+process.stdin.on("end", shutdown);
+process.stdin.on("close", shutdown);
 
 await stdio.start();
 await http.start();

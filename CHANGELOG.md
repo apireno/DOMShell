@@ -3,6 +3,20 @@
 Notable changes to DOMShell — the Chrome extension and the `@apireno/domshell` MCP server.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The two artifacts version independently.
 
+## MCP server `2.0.12` — 2026-11-30
+
+Server-only patch fixing `domshell-proxy`, the stdio bridge used by clients that launch DOMShell as a command (Claude Desktop, CLI-Anything's browser harness). The proxy never exited after its client closed stdin, which made clients that wait for the child process to exit hang. No change to the HTTP server, tools or wire format; no Chrome Web Store action.
+
+### Fixed — MCP server (`2.0.12`)
+
+- **`domshell-proxy` now exits when its client closes stdin.** The SDK's `StdioServerTransport` listens only for stdin `data` and `error`, never `end`, and once a session is initialized the proxy's HTTP client keeps a long-lived `GET /mcp` stream open, which keeps Node running. So after the client disconnected, the proxy stayed alive indefinitely. Clients that wait for the child to exit, such as the Python MCP SDK's `stdio_client`, hung on the teardown of every call. CLI-Anything's browser harness spawns a proxy per call, so in non-daemon mode its first call never returned. The proxy now watches stdin `end`/`close`, gives requests still in flight up to 30 s to be answered, closes the HTTP transport and exits. It does not terminate the server-side session (no `DELETE /mcp`), so lane lifetime is unchanged.
+- **Mutual recursion when the proxy's transports close.** Each transport's `close()` fired the other's, so closing either side recursed until the stack overflowed. This was latent until now, because nothing ever closed the transports.
+
+### Notes — MCP server (`2.0.12`)
+
+- **Verified** against a live 2.0.11 server: the proxy exits within about a second of stdin closing, with in-flight calls still answered, and a client that keeps stdin open is not cut off. CLI-Anything's browser harness (HKUDS/CLI-Anything `main`) completes its wrapper calls in about 2 s with this proxy; with the 2.0.10 and 2.0.11 proxies its first call hangs.
+- **Fully backward-compatible.** Clients that keep the proxy running for the whole session (Claude Desktop, CLI-Anything daemon mode) see no difference. `npx @apireno/domshell` users pick up the fix on their next run; container users don't need to rebuild, since the proxy runs on the client side.
+
 ## MCP server `2.0.11` — 2026-11-16 (security)
 
 Server-only dependency patch. Upgrades `@modelcontextprotocol/sdk` past the upstream advisory [GHSA-f897-62hf-6gxq](https://github.com/modelcontextprotocol/typescript-sdk/security/advisories/GHSA-f897-62hf-6gxq) (HTTP server transports did not limit JSON-RPC batch length), reported to us by **Boundary / OraXLabs** from a source-only review of the 2.0.10 container build. Also refreshes the lockfile's other transitive dependencies to their patched releases. **No DOMShell source changes** besides the version constant; no Chrome Web Store action.

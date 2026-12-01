@@ -1763,7 +1763,10 @@ function parseArgs(args: string[]): ParsedArgs {
   let i = 0;
   while (i < args.length) {
     const a = args[i];
-    if (a === "--help") {
+    if (a === "--") {
+      positional.push(...args.slice(i + 1));
+      break;
+    } else if (a === "--help") {
       flags.add("--help");
     } else if (a === "-l" || a === "--long") {
       flags.add("-l");
